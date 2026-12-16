@@ -1,0 +1,5 @@
+target
+crates/frontend/dist
+.env
+.git
+.DS_Store

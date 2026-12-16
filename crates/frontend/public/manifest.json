@@ -1,0 +1,18 @@
+{
+  "name": "หุ่นดี • ผู้ช่วยลดน้ำหนักตามหลักนักกำหนดอาหาร",
+  "short_name": "หุ่นดี",
+  "description": "โปรแกรมลดน้ำหนักอัจฉริยะ วิเคราะห์รูปอาหารด้วย Gemini ภาษาไทยล้วน โทนสีเขียวมิ้นต์",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f2fbf9",
+  "theme_color": "#0d9488",
+  "lang": "th",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
