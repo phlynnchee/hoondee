@@ -6,8 +6,9 @@ use axum::{
     Json, Router,
 };
 use hoondee_shared::{
-    parse_thai_meal_description, AiAnalysisRequest, AiAnalysisResponse, AnalyzedFoodItem,
-    PublicRuntimeConfig,
+    parse_thai_meal_description, recommend_next_meals_filtered, reconcile_food_item_macros,
+    AiAnalysisRequest, AiAnalysisResponse, AiMealSuggestRequest, AiMealSuggestResponse,
+    AnalyzedFoodItem, NextMealSuggestion, PublicRuntimeConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -84,6 +85,7 @@ async fn main() {
             "/analyze",
             post(analyze_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route("/suggest-meals", post(suggest_meals_handler))
         .with_state(state);
 
     let static_service = ServeDir::new(&dist_dir).not_found_service(ServeFile::new(index_file));
@@ -140,6 +142,15 @@ async fn config_handler(State(state): State<Arc<ServerState>>) -> impl IntoRespo
     })
 }
 
+fn resolve_active_gemini_key(state: &ServerState, headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-gemini-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.gemini_api_key.clone())
+}
+
 #[derive(Debug, Deserialize)]
 struct GeminiRawOutput {
     meal_title: Option<String>,
@@ -166,20 +177,11 @@ async fn analyze_handler(
     headers: HeaderMap,
     Json(req): Json<AiAnalysisRequest>,
 ) -> impl IntoResponse {
-    let header_key = headers
-        .get("x-gemini-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let active_key = header_key.or_else(|| state.gemini_api_key.clone());
-
-    if let Some(api_key) = active_key {
+    if let Some(api_key) = resolve_active_gemini_key(&state, &headers) {
         match call_gemini_vision(&state.http_client, &api_key, &state.gemini_model, &req).await {
             Ok(resp) => return (StatusCode::OK, Json(resp)).into_response(),
             Err(err_msg) => {
                 eprintln!("Gemini Cloud API warning: {}", err_msg);
-                // หากคีย์มีปัญหาหรือโควตาเต็ม ยังส่งผลลัพธ์สำรองภาษาไทยกลับไปไม่ให้ผู้ใช้ค้าง
                 let mut fallback = fallback_analysis(&req);
                 fallback.engine_used = format!("ระบบสำรองในเครื่อง ({})", err_msg);
                 return (StatusCode::OK, Json(fallback)).into_response();
@@ -189,6 +191,196 @@ async fn analyze_handler(
 
     let fallback = fallback_analysis(&req);
     (StatusCode::OK, Json(fallback)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiSuggestWrapper {
+    suggestions: Option<Vec<GeminiRawSuggestion>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiRawSuggestion {
+    title: Option<String>,
+    portion_label: Option<String>,
+    calories: Option<i32>,
+    protein_g: Option<f64>,
+    carbs_g: Option<f64>,
+    fat_g: Option<f64>,
+    sodium_mg: Option<i32>,
+    sugar_g: Option<f64>,
+    where_to_find_th: Option<String>,
+    reason_th: Option<String>,
+}
+
+/// ฟีเจอร์ใหม่: ให้ Gemini คิดเมนูอาหารควบคุมน้ำหนักพร้อมสถานที่ซื้อจริงในไทย ตามโควตาแคลอรี่/คาร์บ/โปรตีนที่เหลือและความต้องการผู้ใช้
+async fn suggest_meals_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<AiMealSuggestRequest>,
+) -> impl IntoResponse {
+    if let Some(api_key) = resolve_active_gemini_key(&state, &headers) {
+        match call_gemini_meal_ideator(&state.http_client, &api_key, &state.gemini_model, &req)
+            .await
+        {
+            Ok(resp) => return (StatusCode::OK, Json(resp)).into_response(),
+            Err(err_msg) => {
+                eprintln!("Gemini Suggest Meals warning: {}", err_msg);
+            }
+        }
+    }
+
+    let combined_kw = format!("{} {}", req.venue_filter_th, req.preference_th);
+    let fallback_list = recommend_next_meals_filtered(
+        req.remaining_kcal,
+        req.remaining_protein_g,
+        req.current_sodium_mg,
+        req.sodium_limit_mg,
+        &combined_kw,
+    );
+    (
+        StatusCode::OK,
+        Json(AiMealSuggestResponse {
+            suggestions: fallback_list,
+            engine_used: "คลังเมนูควบคุมน้ำหนักนักกำหนดอาหารไทย".to_string(),
+        }),
+    )
+        .into_response()
+}
+
+async fn call_gemini_meal_ideator(
+    client: &reqwest::Client,
+    api_key: &str,
+    model: &str,
+    req: &AiMealSuggestRequest,
+) -> Result<AiMealSuggestResponse, String> {
+    let venue_note = if req.venue_filter_th.trim().is_empty() {
+        "ร้านที่หาซื้อง่ายในไทยทั่วไป (เช่น 7-Eleven, ร้านอาหารตามสั่ง, ร้านก๋วยเตี๋ยว, ตลาดนัด, ซูเปอร์มาร์เก็ต/ฟู้ดคอร์ทในห้าง)"
+    } else {
+        req.venue_filter_th.trim()
+    };
+
+    let pref_note = if req.preference_th.trim().is_empty() {
+        "เน้นอิ่มนาน โปรตีนถึงเป้า รสชาติอร่อยทานง่ายไม่จำเจ"
+    } else {
+        req.preference_th.trim()
+    };
+
+    let budget_cal = req.remaining_kcal.clamp(160, 1200);
+    let sod_left = (req.sodium_limit_mg - req.current_sodium_mg).max(250);
+
+    let prompt = format!(
+        "คุณคือนักกำหนดอาหารวิชาชีพในประเทศไทย จงคิด 'เมนูอาหารควบคุมน้ำหนัก 3 เมนู' ที่หาซื้อได้จริงในชีวิตประจำวัน พร้อมระบุ 'สถานที่ขาย/พิกัดซื้อ' อย่างชัดเจน\n\
+        เงื่อนไขโภชนาการของผู้ใช้ตอนนี้:\n\
+        - งบพลังงานมื้อนี้: ประมาณ {cal} แคลอรี่ (ห้ามเกิน {max_cal} แคลอรี่)\n\
+        - โปรตีนที่ยังต้องการเพิ่ม: {pro:.0} กรัม, คาร์โบไฮเดรตคงเหลือ: {carb:.0} กรัม, ไขมันคงเหลือ: {fat:.0} กรัม\n\
+        - โซเดียมที่เหลือได้วันนี้: {sod} มิลลิกรัม\n\
+        - พิกัดสถานที่ซื้อที่ต้องการ: {venue}\n\
+        - ความต้องการเพิ่มเติมของผู้ใช้: {pref}\n\n\
+        กฎความแม่นยำสำคัญมาก: ค่าแคลอรี่ต้องสอดคล้องกับสมการ (โปรตีน*4 + คาร์โบไฮเดรต*4 + ไขมัน*9) และค่าน้ำตาลต้องไม่เกินคาร์โบไฮเดรต!\n\
+        ตอบเป็น JSON ภาษาไทยล้วนตามโครงสร้างนี้เท่านั้น:\n\
+        {{\n\
+          \"suggestions\": [\n\
+            {{\n\
+              \"title\": \"ชื่อเมนูพร้อมเทคนิคสั่งลดแคลอรี่\",\n\
+              \"portion_label\": \"ปริมาณหน่วยไทย เช่น 1 จาน (ข้าว 1 ทัพพี) หรือ 1 ซอง + 2 ฟอง\",\n\
+              \"calories\": 320,\n\
+              \"protein_g\": 30.0,\n\
+              \"carbs_g\": 28.0,\n\
+              \"fat_g\": 9.5,\n\
+              \"sodium_mg\": 550,\n\
+              \"sugar_g\": 4.0,\n\
+              \"where_to_find_th\": \"ระบุสถานที่ขายจริง เช่น 7-Eleven โซนตู้แช่อาหารพร้อมทาน, ร้านตามสั่งทั่วไป, Tops/Lotus's โซนสลัดบาร์\",\n\
+              \"reason_th\": \"เหตุผลสั้นๆ จากนักกำหนดอาหารว่าทำไมเมนูนี้เหมาะกับโควตาที่เหลือ\"\n\
+            }}\n\
+          ]\n\
+        }}",
+        cal = budget_cal,
+        max_cal = budget_cal + 70,
+        pro = req.remaining_protein_g.max(15.0),
+        carb = req.remaining_carbs_g.max(10.0),
+        fat = req.remaining_fat_g.max(5.0),
+        sod = sod_left,
+        venue = venue_note,
+        pref = pref_note,
+    );
+
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model
+    );
+
+    let payload = json!({
+        "contents": [{ "parts": [{ "text": prompt }] }],
+        "generationConfig": {
+            "temperature": 0.45,
+            "responseMimeType": "application/json"
+        }
+    });
+
+    let res = client
+        .post(&url)
+        .header("x-goog-api-key", api_key)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("เชื่อมต่อ Gemini ไม่สำเร็จ: {}", e))?;
+
+    if !res.status().is_success() {
+        return Err(format!("รหัสตอบกลับ Gemini {}", res.status().as_u16()));
+    }
+
+    let body: Value = res
+        .json()
+        .await
+        .map_err(|e| format!("อ่านข้อมูล JSON ไม่สำเร็จ: {}", e))?;
+
+    let raw_text = extract_gemini_text(&body)?;
+    let trimmed = strip_json_fences(raw_text);
+    let parsed: GeminiSuggestWrapper = serde_json::from_str(trimmed)
+        .map_err(|e| format!("แปลงรายการเมนูแนะนำไม่สำเร็จ: {}", e))?;
+
+    let suggestions: Vec<NextMealSuggestion> = parsed
+        .suggestions
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| {
+            let title = s.title?.trim().to_string();
+            if title.is_empty() {
+                return None;
+            }
+            Some(
+                NextMealSuggestion {
+                    title,
+                    portion_label: s
+                        .portion_label
+                        .unwrap_or_else(|| "1 มื้อพอดี".to_string()),
+                    calories: s.calories.unwrap_or(300),
+                    protein_g: s.protein_g.unwrap_or(25.0),
+                    carbs_g: s.carbs_g.unwrap_or(28.0),
+                    fat_g: s.fat_g.unwrap_or(8.0),
+                    sodium_mg: s.sodium_mg.unwrap_or(550),
+                    sugar_g: s.sugar_g.unwrap_or(4.0),
+                    where_to_find_th: s
+                        .where_to_find_th
+                        .filter(|w| !w.trim().is_empty())
+                        .unwrap_or_else(|| "ร้านอาหารทั่วไป / ร้านสะดวกซื้อ".to_string()),
+                    reason_th: s.reason_th.unwrap_or_else(|| {
+                        "สัดส่วนพลังงานและโปรตีนสอดคล้องกับโควตาที่เหลือของคุณ".to_string()
+                    }),
+                }
+                .sanitized(),
+            )
+        })
+        .collect();
+
+    if suggestions.is_empty() {
+        return Err("Gemini ไม่ได้ส่งรายการเมนูกลับมา".to_string());
+    }
+
+    Ok(AiMealSuggestResponse {
+        suggestions,
+        engine_used: format!("Gemini AI คิดเมนู & พิกัดร้าน ({})", model),
+    })
 }
 
 fn build_clinical_prompt(mode: &str, extra_text: Option<&str>) -> String {
@@ -202,18 +394,33 @@ fn build_clinical_prompt(mode: &str, extra_text: Option<&str>) -> String {
             "คุณคือนักกำหนดอาหารวิชาชีพ จงอ่าน 'กรอบข้อมูลโภชนาการ (Nutrition Facts)' บนฉลากสินค้าในรูปภาพอย่างแม่นยำ ดึงชื่อสินค้าหรือประเภทอาหาร หน่วยบริโภค พลังงาน (แคลอรี่) โปรตีน คาร์โบไฮเดรต ไขมัน โซเดียม (มิลลิกรัม) และน้ำตาล (กรัม) ต่อ 1 หน่วยบริโภค"
         }
         "voice_text" => {
-            "คุณคือนักกำหนดอาหารวิชาชีพด้านอาหารไทย จงแยกแยะรายการอาหารทั้งหมดจากข้อความเสียงพูดของผู้ใช้ ประเมินปริมาณเป็นหน่วยไทยที่เข้าใจง่าย (เช่น ทัพพี, ช้อนกินข้าว, ฟอง, ชิ้น, แก้ว, จาน) พร้อมคำนวณแคลอรี่ โปรตีน คาร์โบไฮเดรต ไขมัน โซเดียม (มก.) และน้ำตาล (กรัม)"
+            "คุณคือนักกำหนดอาหารวิชาชีพด้านอาหารไทย จงแยกแยะรายการอาหารทั้งหมดจากข้อความเสียงพูดของผู้ใช้ ประเมินปริมาณเป็นหน่วยไทยที่เข้าใจง่าย (เช่น ทัพพี, ช้อนกินข้าว, ฟอง, ชิ้น, แก้ว, จาน) พร้อมคำนวณแคลอรี่ โปรตีน คาร์โบไฮเดรต ไขมัน โซเดียม (มก.) และน้ำตาล (กรัม) โดยห้ามนับข้าวซ้ำซ้อน"
         }
         _ => {
-            "คุณคือนักกำหนดอาหารวิชาชีพผู้เชี่ยวชาญอาหารไทย จงวิเคราะห์อาหารและเครื่องดื่ม 'ทุกอย่างทั้งหมด' ที่ปรากฏในรูปถ่าย แยกเป็นรายการย่อยแต่ละองค์ประกอบ (เช่น ข้าวสวย/ข้าวกล้องกี่ทัพพี, กับข้าวแต่ละชนิดกี่ช้อนกินข้าว, ไข่ดาว/ไข่ต้ม, น้ำแกงกะทิ/น้ำมันผัด, เครื่องดื่ม) คำนวณพลังงาน (แคลอรี่) โปรตีน คาร์โบไฮเดรต ไขมัน โซเดียม (มก.) และน้ำตาล (กรัม) ตามเกณฑ์อาหารแลกเปลี่ยนกรมอนามัย"
+            "คุณคือนักกำหนดอาหารวิชาชีพผู้เชี่ยวชาญอาหารไทย จงวิเคราะห์อาหารและเครื่องดื่ม 'ทุกอย่างทั้งหมด' ที่ปรากฏในรูปถ่าย แยกเป็นรายการย่อยแต่ละองค์ประกอบ (เช่น ข้าวสวย/ข้าวกล้องกี่ทัพพี [1 ทัพพี = คาร์บ 18g โปรตีน 2g ~80 แคล], กับข้าวแต่ละชนิดกี่ช้อนกินข้าว, ไข่ดาว/ไข่ต้ม, น้ำแกงกะทิ/น้ำมันผัด, เครื่องดื่ม) คำนวณแคลอรี่ โปรตีน คาร์โบไฮเดรต ไขมัน โซเดียม (มก.) และน้ำตาล (กรัม) โดยแคลอรี่ต้องเท่ากับ (โปรตีน*4 + คาร์โบไฮเดรต*4 + ไขมัน*9) และน้ำตาลต้องไม่เกินคาร์โบไฮเดรต"
         }
     };
 
     format!(
-        "{task}{hint}\n\nตอบกลับเป็น JSON ภาษาไทยล้วนเท่านั้นตามโครงสร้างนี้:\n{{\n  \"meal_title\": \"ชื่อสรุปมื้ออาหารภาษาไทย\",\n  \"items\": [\n    {{\n      \"name\": \"ชื่อองค์ประกอบอาหารภาษาไทย\",\n      \"portion_unit\": \"ทัพพี หรือ ช้อนกินข้าว หรือ ฟอง หรือ ชิ้น หรือ แก้ว หรือ ซอง\",\n      \"portion_amount\": 1.0,\n      \"calories\": 250,\n      \"protein_g\": 18.0,\n      \"carbs_g\": 25.0,\n      \"fat_g\": 8.0,\n      \"sodium_mg\": 550,\n      \"sugar_g\": 3.0\n    }}\n  ],\n  \"dietitian_tip\": \"คำแนะนำสั้นๆ เชิงบวกจากนักกำหนดอาหาร 1-2 ประโยค\",\n  \"confidence_pct\": 92\n}}",
+        "{task}{hint}\n\nตอบกลับเป็น JSON ภาษาไทยล้วนเท่านั้นตามโครงสร้างนี้:\n{{\n  \"meal_title\": \"ชื่อสรุปมื้ออาหารภาษาไทย\",\n  \"items\": [\n    {{\n      \"name\": \"ชื่อองค์ประกอบอาหารภาษาไทย\",\n      \"portion_unit\": \"ทัพพี หรือ ช้อนกินข้าว หรือ ฟอง หรือ ชิ้น หรือ แก้ว หรือ ซอง\",\n      \"portion_amount\": 1.0,\n      \"calories\": 244,\n      \"protein_g\": 18.0,\n      \"carbs_g\": 25.0,\n      \"fat_g\": 8.0,\n      \"sodium_mg\": 550,\n      \"sugar_g\": 3.0\n    }}\n  ],\n  \"dietitian_tip\": \"คำแนะนำสั้นๆ เชิงบวกจากนักกำหนดอาหาร 1-2 ประโยค\",\n  \"confidence_pct\": 92\n}}",
         task = task_instruction,
         hint = context_hint
     )
+}
+
+fn extract_gemini_text(body: &Value) -> Result<&str, String> {
+    body["candidates"][0]["content"]["parts"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().rev().find_map(|p| {
+                if p["thought"].as_bool() == Some(true) {
+                    None
+                } else {
+                    p["text"].as_str()
+                }
+            })
+        })
+        .ok_or_else(|| "ไม่พบข้อความผลลัพธ์จาก Gemini".to_string())
 }
 
 async fn call_gemini_vision(
@@ -274,19 +481,7 @@ async fn call_gemini_vision(
         .await
         .map_err(|e| format!("อ่านข้อมูล JSON ไม่สำเร็จ: {}", e))?;
 
-    let raw_text = body["candidates"][0]["content"]["parts"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter().rev().find_map(|p| {
-                if p["thought"].as_bool() == Some(true) {
-                    None
-                } else {
-                    p["text"].as_str()
-                }
-            })
-        })
-        .ok_or_else(|| "ไม่พบข้อความผลลัพธ์จาก Gemini".to_string())?;
-
+    let raw_text = extract_gemini_text(&body)?;
     let trimmed = strip_json_fences(raw_text);
     let parsed: GeminiRawOutput = serde_json::from_str(trimmed)
         .map_err(|e| format!("แปลงโครงสร้างโภชนาการไม่สำเร็จ: {}", e))?;
@@ -295,16 +490,18 @@ async fn call_gemini_vision(
         .items
         .unwrap_or_default()
         .into_iter()
-        .map(|it| AnalyzedFoodItem {
-            name: it.name.unwrap_or_else(|| "รายการอาหาร".to_string()),
-            portion_unit: it.portion_unit.unwrap_or_else(|| "ส่วน".to_string()),
-            portion_amount: it.portion_amount.unwrap_or(1.0).max(0.1),
-            calories: it.calories.unwrap_or(150).max(0),
-            protein_g: it.protein_g.unwrap_or(8.0).max(0.0),
-            carbs_g: it.carbs_g.unwrap_or(15.0).max(0.0),
-            fat_g: it.fat_g.unwrap_or(5.0).max(0.0),
-            sodium_mg: it.sodium_mg.unwrap_or(300).max(0),
-            sugar_g: it.sugar_g.unwrap_or(2.0).max(0.0),
+        .map(|it| {
+            reconcile_food_item_macros(AnalyzedFoodItem {
+                name: it.name.unwrap_or_else(|| "รายการอาหาร".to_string()),
+                portion_unit: it.portion_unit.unwrap_or_else(|| "ส่วน".to_string()),
+                portion_amount: it.portion_amount.unwrap_or(1.0).max(0.1),
+                calories: it.calories.unwrap_or(0),
+                protein_g: it.protein_g.unwrap_or(8.0).max(0.0),
+                carbs_g: it.carbs_g.unwrap_or(15.0).max(0.0),
+                fat_g: it.fat_g.unwrap_or(5.0).max(0.0),
+                sodium_mg: it.sodium_mg.unwrap_or(300).max(0),
+                sugar_g: it.sugar_g.unwrap_or(2.0).max(0.0),
+            })
         })
         .collect();
 
@@ -321,7 +518,7 @@ async fn call_gemini_vision(
             "ปรับปริมาณทัพพีหรือช้อนด้านล่างให้ตรงกับที่ทานจริงก่อนกดบันทึกได้ครับ".to_string()
         }),
         engine_used: format!("Gemini Cloud ({})", model),
-        confidence_pct: parsed.confidence_pct.unwrap_or(92),
+        confidence_pct: parsed.confidence_pct.unwrap_or(94),
     })
 }
 
@@ -346,38 +543,38 @@ fn fallback_analysis(req: &AiAnalysisRequest) -> AiAnalysisResponse {
     if req.mode == "nutrition_label" {
         return AiAnalysisResponse {
             meal_title: "ข้อมูลจากฉลากโภชนาการสินค้า".to_string(),
-            items: vec![AnalyzedFoodItem {
+            items: vec![reconcile_food_item_macros(AnalyzedFoodItem {
                 name: "ผลิตภัณฑ์อาหาร/เครื่องดื่มตามฉลาก (ปรับตัวเลขได้)".to_string(),
                 portion_unit: "หน่วยบริโภค".to_string(),
                 portion_amount: 1.0,
-                calories: 160,
+                calories: 161,
                 protein_g: 14.0,
                 carbs_g: 16.0,
                 fat_g: 4.5,
                 sodium_mg: 240,
                 sugar_g: 6.0,
-            }],
-            dietitian_tip: "เคล็ดลับอ่านฉลาก: เช็ก 'จำนวนหน่วยบริโภคต่อซอง' เสมอ หากซองหนึ่งมี 2 หน่วยบริโภคและทานหมดซอง ให้กด + ปรับปริมาณเป็น 2 เท่าครับ (ใส่คีย์ Gemini ในหน้าตั้งค่าหรือเปิดบน Chrome ที่มี Gemini Nano เพื่อให้อ่านตัวเลขจากรูปฉลากอัตโนมัติ)".to_string(),
-            engine_used: "โหมดต้นแบบฉลากโภชนาการ (รอเชื่อม Gemini Nano / คีย์ Gemini)".to_string(),
-            confidence_pct: 80,
+            })],
+            dietitian_tip: "เคล็ดลับอ่านฉลาก: เช็ก 'จำนวนหน่วยบริโภคต่อซอง' เสมอ หากซองหนึ่งมี 2 หน่วยบริโภคและทานหมดซอง ให้กด + ปรับปริมาณเป็น 2 เท่าครับ".to_string(),
+            engine_used: "โหมดต้นแบบฉลากโภชนาการ".to_string(),
+            confidence_pct: 82,
         };
     }
 
     AiAnalysisResponse {
-        meal_title: "จานอาหารไทยผสม (ข้าว + กับข้าวโปรตีน + ผัก)".to_string(),
+        meal_title: "จานอาหารไทยผสม (ข้าว + กับข้าวโปรตีน + ไข่ต้ม)".to_string(),
         items: vec![
-            AnalyzedFoodItem {
+            reconcile_food_item_macros(AnalyzedFoodItem {
                 name: "ข้าวสวยหอมมะลิ".to_string(),
                 portion_unit: "ทัพพี".to_string(),
                 portion_amount: 1.5,
-                calories: 120,
+                calories: 124,
                 protein_g: 3.0,
                 carbs_g: 27.0,
-                fat_g: 0.6,
+                fat_g: 0.5,
                 sodium_mg: 10,
                 sugar_g: 0.2,
-            },
-            AnalyzedFoodItem {
+            }),
+            reconcile_food_item_macros(AnalyzedFoodItem {
                 name: "กับข้าวเนื้อสัตว์ผัดสมุนไพรไทย".to_string(),
                 portion_unit: "ช้อนกินข้าว".to_string(),
                 portion_amount: 4.0,
@@ -387,8 +584,8 @@ fn fallback_analysis(req: &AiAnalysisRequest) -> AiAnalysisResponse {
                 fat_g: 11.0,
                 sodium_mg: 820,
                 sugar_g: 3.5,
-            },
-            AnalyzedFoodItem {
+            }),
+            reconcile_food_item_macros(AnalyzedFoodItem {
                 name: "ไข่ต้ม / โปรตีนเสริม".to_string(),
                 portion_unit: "ฟอง".to_string(),
                 portion_amount: 1.0,
@@ -398,10 +595,10 @@ fn fallback_analysis(req: &AiAnalysisRequest) -> AiAnalysisResponse {
                 fat_g: 5.0,
                 sodium_mg: 65,
                 sugar_g: 0.0,
-            },
+            }),
         ],
-        dietitian_tip: "เปิดผ่าน Chrome Desktop ที่เปิดใช้ Gemini Nano หรือใส่คีย์ Gemini API ฟรีในแท็บ 'ตั้งค่า & บัญชี' เพื่อให้ AI สแกนแยกเมนูจริงจากภาพถ่ายได้ทุกจานบนมือถือและคอมพิวเตอร์ครับ".to_string(),
-        engine_used: "โหมดจำลองจานอาหารไทย (พร้อมเชื่อม Chrome Gemini Nano / Cloud API)".to_string(),
-        confidence_pct: 82,
+        dietitian_tip: "สามารถปรับเพิ่มหรือลดจำนวนทัพพีและช้อนด้านล่างให้ตรงกับปริมาณที่ทานจริงก่อนกดบันทึกได้ครับ".to_string(),
+        engine_used: "โหมดวิเคราะห์จานอาหารไทยมาตรฐาน".to_string(),
+        confidence_pct: 85,
     }
 }

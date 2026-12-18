@@ -1,5 +1,6 @@
 use hoondee_shared::{
-    days_to_ymd, AiAnalysisResponse, AnalyzedFoodItem, AppStateData,
+    days_to_ymd, reconcile_food_item_macros, AiAnalysisResponse, AiMealSuggestRequest,
+    AiMealSuggestResponse, AnalyzedFoodItem, AppStateData, NextMealSuggestion,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -456,17 +457,17 @@ fn parse_nano_json_output(raw: &str) -> Result<AiAnalysisResponse, String> {
         if name.is_empty() || name == "ชื่ออาหาร" || name.contains("specific Thai") {
             return Err("โมเดลส่งค่าตัวอย่างกลับมา".to_string());
         }
-        items.push(AnalyzedFoodItem {
+        items.push(reconcile_food_item_macros(AnalyzedFoodItem {
             name,
             portion_unit: it["portion_unit"].as_str().unwrap_or("ส่วน").to_string(),
             portion_amount: it["portion_amount"].as_f64().unwrap_or(1.0).max(0.1),
-            calories: it["calories"].as_i64().unwrap_or(180) as i32,
+            calories: it["calories"].as_i64().unwrap_or(0) as i32,
             protein_g: it["protein_g"].as_f64().unwrap_or(10.0),
             carbs_g: it["carbs_g"].as_f64().unwrap_or(18.0),
             fat_g: it["fat_g"].as_f64().unwrap_or(6.0),
             sodium_mg: it["sodium_mg"].as_i64().unwrap_or(400) as i32,
             sugar_g: it["sugar_g"].as_f64().unwrap_or(2.0),
-        });
+        }));
     }
     if items.is_empty() {
         return Err("ไม่มีรายการอาหารใน JSON".to_string());
@@ -486,6 +487,130 @@ fn parse_nano_json_output(raw: &str) -> Result<AiAnalysisResponse, String> {
             .to_string(),
         engine_used: "Gemini Nano ในตัว Chrome (ประมวลผลฟรีในเครื่อง)".to_string(),
         confidence_pct: 92,
+    })
+}
+
+/// โหมด ก (Hybrid): ให้ Gemini Nano ในตัว Chrome คิดเมนูควบคุมน้ำหนักพร้อมสถานที่ขาย (หากพร้อมใช้งาน)
+pub async fn try_chrome_builtin_meal_suggestions(
+    req: &AiMealSuggestRequest,
+) -> Result<AiMealSuggestResponse, String> {
+    let win = web_sys::window().ok_or_else(|| "ไม่พบหน้าต่างเบราว์เซอร์".to_string())?;
+    let lm = js_sys::Reflect::get(&win, &JsValue::from_str("LanguageModel"))
+        .map_err(|_| "ไม่พบ LanguageModel API".to_string())?;
+    if lm.is_undefined() || lm.is_null() {
+        return Err("ไม่มี Gemini Nano ในตัว Chrome".to_string());
+    }
+
+    let create_fn: js_sys::Function = js_sys::Reflect::get(&lm, &JsValue::from_str("create"))
+        .map_err(|_| "ไม่พบ create".to_string())?
+        .dyn_into()
+        .map_err(|_| "create ไม่ใช่ฟังก์ชัน".to_string())?;
+
+    let session_promise: js_sys::Promise = create_fn
+        .call0(&lm)
+        .map_err(|_| "สร้างเซสชันไม่สำเร็จ".to_string())?
+        .dyn_into()
+        .map_err(|_| "ผลลัพธ์ไม่ใช่ Promise".to_string())?;
+
+    let session = JsFuture::from(session_promise)
+        .await
+        .map_err(|_| "Gemini Nano ไม่พร้อม".to_string())?;
+
+    let prompt_fn: js_sys::Function = js_sys::Reflect::get(&session, &JsValue::from_str("prompt"))
+        .map_err(|_| "ไม่พบ prompt".to_string())?
+        .dyn_into()
+        .map_err(|_| "prompt ไม่ใช่ฟังก์ชัน".to_string())?;
+
+    let instruction = format!(
+        "You are a Thai clinical dietitian. Suggest 3 realistic Thai weight-loss meals with exact places to buy in Thailand. Budget: ~{} kcal, protein needed: {:.0}g, venue preference: '{}', craving/request: '{}'. Respond ONLY with valid JSON object having key 'suggestions' (array of 3 objects, each having keys: title [Thai dish name], portion_label [Thai portion], calories [int], protein_g [number], carbs_g [number], fat_g [number], sodium_mg [int], sugar_g [number], where_to_find_th [specific store/place in Thailand like 7-Eleven, Tops, Lotus's, ร้านตามสั่ง, ตลาดนัด], reason_th [short Thai dietitian reason]).",
+        req.remaining_kcal.clamp(160, 900),
+        req.remaining_protein_g.max(15.0),
+        req.venue_filter_th,
+        req.preference_th
+    );
+
+    let schema_json = r#"{
+      "type": "object",
+      "required": ["suggestions"],
+      "properties": {
+        "suggestions": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["title", "portion_label", "calories", "protein_g", "carbs_g", "fat_g", "sodium_mg", "sugar_g", "where_to_find_th", "reason_th"],
+            "properties": {
+              "title": { "type": "string" },
+              "portion_label": { "type": "string" },
+              "calories": { "type": "integer" },
+              "protein_g": { "type": "number" },
+              "carbs_g": { "type": "number" },
+              "fat_g": { "type": "number" },
+              "sodium_mg": { "type": "integer" },
+              "sugar_g": { "type": "number" },
+              "where_to_find_th": { "type": "string" },
+              "reason_th": { "type": "string" }
+            }
+          }
+        }
+      }
+    }"#;
+
+    let reply_promise_val = if let Ok(schema_obj) = js_sys::JSON::parse(schema_json) {
+        let p_opts = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&p_opts, &JsValue::from_str("responseConstraint"), &schema_obj);
+        prompt_fn
+            .call2(&session, &JsValue::from_str(&instruction), &p_opts)
+            .or_else(|_| prompt_fn.call1(&session, &JsValue::from_str(&instruction)))
+            .map_err(|_| "เรียก prompt ไม่สำเร็จ".to_string())?
+    } else {
+        prompt_fn
+            .call1(&session, &JsValue::from_str(&instruction))
+            .map_err(|_| "เรียก prompt ไม่สำเร็จ".to_string())?
+    };
+
+    let reply_promise: js_sys::Promise = reply_promise_val.dyn_into().map_err(|_| "ไม่ใช่ Promise")?;
+    let reply_val = JsFuture::from(reply_promise).await.map_err(|_| "ประมวลผลล้มเหลว")?;
+    let raw = reply_val.as_string().ok_or("ว่างเปล่า")?;
+
+    let s_idx = raw.find('{').ok_or("ไม่พบ JSON")?;
+    let e_idx = raw.rfind('}').ok_or("JSON ไม่ครบ")?;
+    let v: Value = serde_json::from_str(&raw[s_idx..=e_idx]).map_err(|_| "แปลง JSON ไม่ได้")?;
+    let arr = v["suggestions"].as_array().ok_or("ไม่มี suggestions")?;
+
+    let mut out = Vec::new();
+    for it in arr {
+        let title = it["title"].as_str().unwrap_or("").trim().to_string();
+        let venue = it["where_to_find_th"].as_str().unwrap_or("").trim().to_string();
+        if title.is_empty() || venue.is_empty() || title.contains("Thai dish") {
+            return Err("ผลลัพธ์เป็นค่าตัวอย่าง".to_string());
+        }
+        out.push(
+            NextMealSuggestion {
+                title,
+                portion_label: it["portion_label"].as_str().unwrap_or("1 มื้อพอดี").to_string(),
+                calories: it["calories"].as_i64().unwrap_or(300) as i32,
+                protein_g: it["protein_g"].as_f64().unwrap_or(25.0),
+                carbs_g: it["carbs_g"].as_f64().unwrap_or(28.0),
+                fat_g: it["fat_g"].as_f64().unwrap_or(8.0),
+                sodium_mg: it["sodium_mg"].as_i64().unwrap_or(500) as i32,
+                sugar_g: it["sugar_g"].as_f64().unwrap_or(4.0),
+                where_to_find_th: venue,
+                reason_th: it["reason_th"]
+                    .as_str()
+                    .unwrap_or("เหมาะสมกับโควตาแคลอรี่และโปรตีนที่เหลือของคุณ")
+                    .to_string(),
+            }
+            .sanitized(),
+        );
+    }
+
+    if out.is_empty() {
+        return Err("ไม่มีเมนู".to_string());
+    }
+    Ok(AiMealSuggestResponse {
+        suggestions: out,
+        engine_used: "Gemini Nano ในตัว Chrome (คิดเมนู & พิกัดซื้อฟรีในเครื่อง)".to_string(),
     })
 }
 
@@ -542,46 +667,57 @@ pub async fn fetch_openfoodfacts_barcode(code: &str) -> Result<AiAnalysisRespons
         .to_string();
 
     let nut = &prod["nutriments"];
-    let cal = nut["energy-kcal_serving"]
-        .as_f64()
-        .or_else(|| nut["energy-kcal_100g"].as_f64())
-        .unwrap_or(140.0)
-        .round() as i32;
-    let pro = nut["proteins_serving"]
-        .as_f64()
-        .or_else(|| nut["proteins_100g"].as_f64())
-        .unwrap_or(5.0);
-    let carb = nut["carbohydrates_serving"]
-        .as_f64()
-        .or_else(|| nut["carbohydrates_100g"].as_f64())
-        .unwrap_or(18.0);
-    let fat = nut["fat_serving"]
-        .as_f64()
-        .or_else(|| nut["fat_100g"].as_f64())
-        .unwrap_or(4.0);
-    let sugar = nut["sugars_serving"]
-        .as_f64()
-        .or_else(|| nut["sugars_100g"].as_f64())
-        .unwrap_or(5.0);
-    let sod_g = nut["sodium_serving"]
-        .as_f64()
-        .or_else(|| nut["sodium_100g"].as_f64())
-        .unwrap_or(0.2);
+    // ใช้หน่วยต่อหนึ่งบริโภค (_serving) ยกชุด หรือ ต่อ 100 กรัม (_100g) ยกชุด เพื่อป้องกันการผสมหน่วยข้ามกัน
+    let use_serving = nut["energy-kcal_serving"].as_f64().is_some()
+        && (nut["proteins_serving"].as_f64().is_some()
+            || nut["carbohydrates_serving"].as_f64().is_some());
+
+    let (unit_label, cal, pro, carb, fat, sugar, sod_g) = if use_serving {
+        let sod = nut["sodium_serving"]
+            .as_f64()
+            .or_else(|| nut["salt_serving"].as_f64().map(|s| s / 2.5))
+            .unwrap_or(0.15);
+        (
+            "หน่วยบริโภค",
+            nut["energy-kcal_serving"].as_f64().unwrap_or(0.0).round() as i32,
+            nut["proteins_serving"].as_f64().unwrap_or(0.0),
+            nut["carbohydrates_serving"].as_f64().unwrap_or(0.0),
+            nut["fat_serving"].as_f64().unwrap_or(0.0),
+            nut["sugars_serving"].as_f64().unwrap_or(0.0),
+            sod,
+        )
+    } else {
+        let sod = nut["sodium_100g"]
+            .as_f64()
+            .or_else(|| nut["salt_100g"].as_f64().map(|s| s / 2.5))
+            .unwrap_or(0.15);
+        (
+            "100 กรัม",
+            nut["energy-kcal_100g"].as_f64().unwrap_or(140.0).round() as i32,
+            nut["proteins_100g"].as_f64().unwrap_or(5.0),
+            nut["carbohydrates_100g"].as_f64().unwrap_or(18.0),
+            nut["fat_100g"].as_f64().unwrap_or(4.0),
+            nut["sugars_100g"].as_f64().unwrap_or(5.0),
+            sod,
+        )
+    };
+
+    let clean_item = reconcile_food_item_macros(AnalyzedFoodItem {
+        name: name.clone(),
+        portion_unit: unit_label.to_string(),
+        portion_amount: 1.0,
+        calories: cal,
+        protein_g: pro,
+        carbs_g: carb,
+        fat_g: fat,
+        sodium_mg: (sod_g * 1000.0).round() as i32,
+        sugar_g: sugar,
+    });
 
     Ok(AiAnalysisResponse {
-        meal_title: name.clone(),
-        items: vec![AnalyzedFoodItem {
-            name,
-            portion_unit: "หน่วยบริโภค".to_string(),
-            portion_amount: 1.0,
-            calories: cal,
-            protein_g: (pro * 10.0).round() / 10.0,
-            carbs_g: (carb * 10.0).round() / 10.0,
-            fat_g: (fat * 10.0).round() / 10.0,
-            sodium_mg: (sod_g * 1000.0).round() as i32,
-            sugar_g: (sugar * 10.0).round() / 10.0,
-        }],
-        dietitian_tip: format!("ดึงข้อมูลจากบาร์โค้ด {} สำเร็จ สามารถปรับจำนวนหน่วยบริโภคที่ทานจริงก่อนบันทึกได้ครับ", code),
+        meal_title: name,
+        items: vec![clean_item],
+        dietitian_tip: format!("ดึงข้อมูลจากบาร์โค้ด {} สำเร็จ (คำนวณต่อ {}) สามารถปรับจำนวนที่ทานจริงก่อนบันทึกได้ครับ", code, unit_label),
         engine_used: "สแกนบาร์โค้ดสินค้า (OpenFoodFacts)".to_string(),
         confidence_pct: 96,
     })

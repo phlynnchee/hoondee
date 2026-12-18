@@ -14,8 +14,8 @@ use gloo_timers::callback::Interval;
 use hoondee_shared::{AppStateData, PublicRuntimeConfig};
 use leptos::*;
 use supabase_client::{
-    delete_meal_on_supabase, sync_state_with_supabase, FALLBACK_SUPABASE_ANON_KEY,
-    FALLBACK_SUPABASE_URL,
+    delete_favorite_on_supabase, delete_meal_on_supabase, sync_state_with_supabase,
+    FALLBACK_SUPABASE_ANON_KEY, FALLBACK_SUPABASE_URL,
 };
 use tab_ai_scanner::AiScannerTab;
 use tab_dashboard::DashboardTab;
@@ -78,7 +78,10 @@ fn HoondeeApp() -> impl IntoView {
 
         spawn_local(async move {
             match sync_state_with_supabase(&url, &anon, &sess, &snapshot).await {
-                Ok(merged) => {
+                Ok((merged, maybe_new_sess)) => {
+                    if let Some(renewed) = maybe_new_sess {
+                        auth_session.set(Some(renewed));
+                    }
                     app_state.set(merged);
                 }
                 Err(err) => {
@@ -96,6 +99,16 @@ fn HoondeeApp() -> impl IntoView {
         let (url, anon) = supabase_cfg.get_untracked();
         spawn_local(async move {
             delete_meal_on_supabase(&url, &anon, &sess, &entry_id).await;
+        });
+    });
+
+    let delete_cloud_favorite = Callback::new(move |fav_id: String| {
+        let Some(sess) = auth_session.get_untracked() else {
+            return;
+        };
+        let (url, anon) = supabase_cfg.get_untracked();
+        spawn_local(async move {
+            delete_favorite_on_supabase(&url, &anon, &sess, &fav_id).await;
         });
     });
 
@@ -218,6 +231,7 @@ fn HoondeeApp() -> impl IntoView {
                                 active_tab=active_tab
                                 toast_msg=toast_msg
                                 trigger_cloud_sync=trigger_cloud_sync
+                                delete_cloud_favorite=delete_cloud_favorite
                             />
                         }.into_view(),
                         "progress" => view! {

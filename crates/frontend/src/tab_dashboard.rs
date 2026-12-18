@@ -1,10 +1,11 @@
 use crate::browser_apis::{
-    download_mint_progress_card, generate_client_id, load_local_thumbnails, now_epoch_ms,
-    today_ymd_local,
+    download_mint_progress_card, generate_client_id, load_local_thumbnails,
+    load_personal_gemini_key, now_epoch_ms, today_ymd_local, try_chrome_builtin_meal_suggestions,
 };
 use hoondee_shared::{
-    compute_ewma_weight_trend, compute_gentle_streak, daily_dietitian_tips, recommend_next_meals,
-    AppStateData, DailyMetric, FavoriteMeal, IfProtocol, MealEntry, MealSlot,
+    compute_ewma_weight_trend, compute_gentle_streak, daily_dietitian_tips,
+    recommend_next_meals_filtered, AiMealSuggestRequest, AiMealSuggestResponse, AppStateData,
+    DailyMetric, FavoriteMeal, IfProtocol, MealEntry, MealSlot, NextMealSuggestion,
 };
 use leptos::*;
 
@@ -134,6 +135,69 @@ pub fn DashboardTab(
         let tips = daily_dietitian_tips();
         let idx = (now_epoch_ms() as usize / 86_400_000) % tips.len();
         tips[idx]
+    };
+
+    // สถานะระบบ Gemini คิดเมนูควบคุมน้ำหนัก + พิกัดสถานที่ซื้อ
+    let venue_filter = create_rw_signal(String::new());
+    let ai_pref_input = create_rw_signal(String::new());
+    let ai_suggest_busy = create_rw_signal(false);
+    let ai_custom_meals: RwSignal<Option<(String, Vec<NextMealSuggestion>)>> = create_rw_signal(None);
+
+    let ask_gemini_for_meals = move |_| {
+        let p = app_state.get_untracked().profile;
+        let (cal, pro, carb, fat, sod, _) = today_totals.get_untracked();
+        let req = AiMealSuggestRequest {
+            remaining_kcal: (p.daily_calorie_target - cal).max(180),
+            remaining_protein_g: ((p.protein_target_g as f64) - pro).max(15.0),
+            remaining_carbs_g: ((p.carbs_target_g as f64) - carb).max(15.0),
+            remaining_fat_g: ((p.fat_target_g as f64) - fat).max(5.0),
+            current_sodium_mg: sod,
+            sodium_limit_mg: p.sodium_limit_mg,
+            preference_th: ai_pref_input.get_untracked(),
+            venue_filter_th: venue_filter.get_untracked(),
+        };
+
+        ai_suggest_busy.set(true);
+        spawn_local(async move {
+            // ลำดับที่ 1: ลองให้ Chrome Built-in Gemini Nano คิดเมนู + พิกัดซื้อในเครื่องก่อน
+            if let Ok(nano_res) = try_chrome_builtin_meal_suggestions(&req).await {
+                ai_custom_meals.set(Some((nano_res.engine_used, nano_res.suggestions)));
+                ai_suggest_busy.set(false);
+                return;
+            }
+
+            // ลำดับที่ 2: เรียก Gemini Cloud API (/api/suggest-meals) บนเซิร์ฟเวอร์ Rust Axum
+            let personal_key = load_personal_gemini_key();
+            let mut builder = gloo_net::http::Request::post("/api/suggest-meals")
+                .header("Content-Type", "application/json");
+            if !personal_key.is_empty() {
+                builder = builder.header("x-gemini-api-key", &personal_key);
+            }
+
+            if let Ok(ready) = builder.json(&req) {
+                if let Ok(resp) = ready.send().await {
+                    if let Ok(parsed) = resp.json::<AiMealSuggestResponse>().await {
+                        ai_custom_meals.set(Some((parsed.engine_used, parsed.suggestions)));
+                        ai_suggest_busy.set(false);
+                        return;
+                    }
+                }
+            }
+
+            let kw = format!("{} {}", req.venue_filter_th, req.preference_th);
+            let fallback = recommend_next_meals_filtered(
+                req.remaining_kcal,
+                req.remaining_protein_g,
+                req.current_sodium_mg,
+                req.sodium_limit_mg,
+                &kw,
+            );
+            ai_custom_meals.set(Some((
+                "คลังเมนูควบคุมน้ำหนักนักกำหนดอาหารไทย".to_string(),
+                fallback,
+            )));
+            ai_suggest_busy.set(false);
+        });
     };
 
     view! {
@@ -478,50 +542,118 @@ pub fn DashboardTab(
             </div>
         </div>
 
-        // ฟีเจอร์ 3: ผู้ช่วยแนะนำ "มื้อถัดไปกินอะไรดี?" จากงบแคลอรี่และโปรตีนที่เหลือจริง
+        // ฟีเจอร์ 3 + Gemini Meal & Store Ideator: แนะนำและคิดเมนูควบคุมน้ำหนักพร้อมสถานที่ขายจริง
         <div class="card card-mint-tint">
-            <div class="card-header">
+            <div class="card-header" style="margin-bottom:0.6rem;">
                 <div>
-                    <h3 class="card-title">"🍽️ มื้อถัดไปกินอะไรดี? (คำนวณจากโควตาที่เหลือของคุณตอนนี้)"</h3>
+                    <h3 class="card-title">"🍽️ มื้อถัดไปกินอะไรดี? & ให้ Gemini คิดเมนูคุมน้ำหนักพร้อมสถานที่ขาย"</h3>
                     <p class="card-subtitle">
                         {move || {
                             let p = app_state.get().profile;
-                            let (cal, pro, _, _, _, _) = today_totals.get();
+                            let (cal, pro, carb, _, _, _) = today_totals.get();
                             let rem_cal = (p.daily_calorie_target - cal).max(0);
                             let rem_pro = ((p.protein_target_g as f64) - pro).max(0.0);
-                            format!("โควตาคงเหลือ {} แคลอรี่ • ยังต้องการโปรตีนอีก {:.0} กรัม", rem_cal, rem_pro)
+                            let rem_carb = ((p.carbs_target_g as f64) - carb).max(0.0);
+                            format!(
+                                "โควตาคงเหลือ {} แคลอรี่ • โปรตีนอีก {:.0}g • คาร์โบไฮเดรตอีก {:.0}g",
+                                rem_cal, rem_pro, rem_carb
+                            )
                         }}
                     </p>
                 </div>
+                {move || {
+                    ai_custom_meals.get().map(|(eng, _)| {
+                        view! { <span class="pill pill-mint">{format!("✨ {}", eng)}</span> }
+                    })
+                }}
+            </div>
+
+            // ตัวเลือกพิกัดร้านค้าใกล้ตัว
+            <div style="margin-bottom:0.65rem;">
+                <span class="field-label">"เลือกสถานที่ซื้อที่คุณสะดวกตอนนี้:"</span>
+                <div class="chip-row">
+                    {[
+                        ("", "ทุกสถานที่"),
+                        ("7-Eleven", "🏪 7-Eleven / ร้านสะดวกซื้อ"),
+                        ("ตามสั่ง", "🍳 ร้านอาหารตามสั่ง"),
+                        ("ศูนย์อาหาร", "🏬 ฟู้ดคอร์ท / ห้าง / ซูเปอร์มาร์เก็ต"),
+                        ("ตลาด", "🌶️ ตลาดนัด / ร้านส้มตำ-ปลาเผา"),
+                        ("ก๋วยเตี๋ยว", "🍜 ร้านก๋วยเตี๋ยว / เกาเหลา"),
+                    ]
+                    .into_iter()
+                    .map(|(val, lbl)| {
+                        view! {
+                            <button
+                                class=move || if venue_filter.get() == val { "chip selected" } else { "chip" }
+                                on:click=move |_| {
+                                    venue_filter.set(val.to_string());
+                                    ai_custom_meals.set(None);
+                                }
+                            >
+                                {lbl}
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+                </div>
+            </div>
+
+            // ช่องสั่งให้ Gemini คิดเมนูใหม่พร้อมสถานที่ขายตามความอยากกิน
+            <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.85rem;">
+                <input
+                    type="text"
+                    class="input"
+                    style="flex:1; min-width:220px;"
+                    placeholder="บอก Gemini เช่น อยากกินของแซ่บไม่อ้วน, เมนูเส้นอุ่นๆ แถวออฟฟิศ, ของกินใน Lotus's / Tops..."
+                    prop:value=move || ai_pref_input.get()
+                    on:input=move |ev| ai_pref_input.set(event_target_value(&ev))
+                />
+                <button
+                    class="btn btn-primary"
+                    disabled=move || ai_suggest_busy.get()
+                    on:click=ask_gemini_for_meals
+                >
+                    {move || if ai_suggest_busy.get() {
+                        "⏳ Gemini กำลังคิดเมนู & พิกัดซื้อ..."
+                    } else {
+                        "✨ ให้ Gemini คิดเมนู + สถานที่ขาย"
+                    }}
+                </button>
             </div>
 
             <div style="display:flex; flex-direction:column; gap:0.6rem;">
                 {move || {
-                    let p = app_state.get().profile;
-                    let (cal, pro, _, _, sod, _) = today_totals.get();
-                    let suggestions = recommend_next_meals(
-                        p.daily_calorie_target - cal,
-                        (p.protein_target_g as f64) - pro,
-                        sod,
-                        p.sodium_limit_mg,
-                    );
+                    let suggestions = if let Some((_, custom_list)) = ai_custom_meals.get() {
+                        custom_list
+                    } else {
+                        let p = app_state.get().profile;
+                        let (cal, pro, _, _, sod, _) = today_totals.get();
+                        recommend_next_meals_filtered(
+                            p.daily_calorie_target - cal,
+                            (p.protein_target_g as f64) - pro,
+                            sod,
+                            p.sodium_limit_mg,
+                            &venue_filter.get(),
+                        )
+                    };
 
                     suggestions
                         .into_iter()
                         .map(|sug| {
                             let sug_for_add = sug.clone();
+                            let sug_for_fav = sug.clone();
                             view! {
                                 <div class="meal-row" style="background:#ffffff;">
                                     <div style="min-width:0;">
-                                        <div style="font-weight:700; font-size:0.92rem; color:var(--ink-900);">
+                                        <div style="font-weight:700; font-size:0.93rem; color:var(--ink-900);">
                                             {sug.title}
-                                            <span class="pill pill-mint" style="margin-left:0.45rem; font-size:0.72rem;">
-                                                {sug.where_to_find_th}
-                                            </span>
                                         </div>
-                                        <div class="tabular" style="font-size:0.8rem; color:var(--mint-700); font-weight:600; margin-top:0.15rem;">
+                                        <div style="font-size:0.8rem; font-weight:700; color:var(--mint-700); margin-top:0.15rem;">
+                                            {format!("📍 ซื้อได้ที่: {}", sug.where_to_find_th)}
+                                        </div>
+                                        <div class="tabular" style="font-size:0.8rem; color:var(--ink-700); font-weight:600; margin-top:0.15rem;">
                                             {format!(
-                                                "{} แคลอรี่ • โปรตีน {:.0}g • คาร์บ {:.0}g • ไขมัน {:.0}g • โซเดียม {} มก.",
+                                                "{} แคลอรี่ • โปรตีน {:.1}g • คาร์บ {:.1}g • ไขมัน {:.1}g • โซเดียม {} มก.",
                                                 sug.calories, sug.protein_g, sug.carbs_g, sug.fat_g, sug.sodium_mg
                                             )}
                                         </div>
@@ -529,33 +661,59 @@ pub fn DashboardTab(
                                             {sug.reason_th}
                                         </div>
                                     </div>
-                                    <button
-                                        class="btn btn-soft btn-sm"
-                                        style="flex-shrink:0;"
-                                        on:click=move |_| {
-                                            let entry = MealEntry {
-                                                client_entry_id: generate_client_id("rec"),
-                                                logged_date: today_ymd_local(),
-                                                meal_slot: MealSlot::Dinner,
-                                                title: sug_for_add.title.clone(),
-                                                portion_label: sug_for_add.portion_label.clone(),
-                                                calories: sug_for_add.calories,
-                                                protein_g: sug_for_add.protein_g,
-                                                carbs_g: sug_for_add.carbs_g,
-                                                fat_g: sug_for_add.fat_g,
-                                                sodium_mg: sug_for_add.sodium_mg,
-                                                sugar_g: sug_for_add.sugar_g,
-                                                source_kind: "recommender".to_string(),
-                                                items_breakdown: Vec::new(),
-                                                created_epoch_ms: now_epoch_ms(),
-                                            };
-                                            app_state.update(|st| st.meals.insert(0, entry));
-                                            toast_msg.set(Some("บันทึกเมนูแนะนำเข้าสมุดวันนี้เรียบร้อยแล้ว!".to_string()));
-                                            trigger_cloud_sync.call(());
-                                        }
-                                    >
-                                        "+ บันทึกมื้อนี้"
-                                    </button>
+                                    <div style="display:flex; flex-direction:column; gap:0.35rem; flex-shrink:0;">
+                                        <button
+                                            class="btn btn-soft btn-sm"
+                                            on:click=move |_| {
+                                                let entry = MealEntry {
+                                                    client_entry_id: generate_client_id("rec"),
+                                                    logged_date: today_ymd_local(),
+                                                    meal_slot: MealSlot::Dinner,
+                                                    title: sug_for_add.title.clone(),
+                                                    portion_label: format!("{} • 📍 {}", sug_for_add.portion_label, sug_for_add.where_to_find_th),
+                                                    calories: sug_for_add.calories,
+                                                    protein_g: sug_for_add.protein_g,
+                                                    carbs_g: sug_for_add.carbs_g,
+                                                    fat_g: sug_for_add.fat_g,
+                                                    sodium_mg: sug_for_add.sodium_mg,
+                                                    sugar_g: sug_for_add.sugar_g,
+                                                    source_kind: "recommender".to_string(),
+                                                    items_breakdown: Vec::new(),
+                                                    created_epoch_ms: now_epoch_ms(),
+                                                };
+                                                app_state.update(|st| st.meals.insert(0, entry));
+                                                toast_msg.set(Some("บันทึกเมนูแนะนำเข้าสมุดวันนี้เรียบร้อยแล้ว!".to_string()));
+                                                trigger_cloud_sync.call(());
+                                            }
+                                        >
+                                            "+ บันทึกมื้อนี้"
+                                        </button>
+                                        <button
+                                            class="btn btn-outline btn-sm"
+                                            on:click=move |_| {
+                                                let fav = FavoriteMeal {
+                                                    client_fav_id: generate_client_id("fav"),
+                                                    title: sug_for_fav.title.clone(),
+                                                    portion_label: format!("📍 {}", sug_for_fav.where_to_find_th),
+                                                    calories: sug_for_fav.calories,
+                                                    protein_g: sug_for_fav.protein_g,
+                                                    carbs_g: sug_for_fav.carbs_g,
+                                                    fat_g: sug_for_fav.fat_g,
+                                                    sodium_mg: sug_for_fav.sodium_mg,
+                                                    sugar_g: sug_for_fav.sugar_g,
+                                                };
+                                                app_state.update(|st| {
+                                                    if !st.favorites.iter().any(|x| x.title == fav.title) {
+                                                        st.favorites.insert(0, fav);
+                                                    }
+                                                });
+                                                toast_msg.set(Some("⭐ เก็บเมนูนี้เข้าชุดมื้อประจำ 1 แตะแล้ว!".to_string()));
+                                                trigger_cloud_sync.call(());
+                                            }
+                                        >
+                                            "⭐ เก็บไว้กินประจำ"
+                                        </button>
+                                    </div>
                                 </div>
                             }
                         })

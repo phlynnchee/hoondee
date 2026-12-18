@@ -1,4 +1,4 @@
-use crate::models::{ActivityLevel, Gender, PaceGoal, UserProfile};
+use crate::models::{ActivityLevel, AnalyzedFoodItem, Gender, PaceGoal, UserProfile};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,19 +155,25 @@ pub fn calculate_clinical_plan(
         }
     };
 
-    // คำนวณโปรตีนโดยอิงน้ำหนักเป้าหมายที่ปรับสมดุล (1.6 กรัม/กก.) เพื่อรักษามวลกล้ามเนื้อ
+    // คำนวณโปรตีนโดยอิงน้ำหนักเป้าหมายที่ปรับสมดุล (1.65 กรัม/กก.) แต่ไม่เกิน 35% ของพลังงานรวมเพื่อให้คาร์บและไขมันสมดุลพอดีกับงบแคลอรี่
     let h_m = height_cm / 100.0;
     let ideal_weight = 21.5 * h_m * h_m;
     let ref_weight = target_weight_kg
         .max(ideal_weight * 0.9)
         .min(current_weight_kg);
-    let protein_target_g = ((ref_weight * 1.65).round() as i32).clamp(65, 190);
+    let max_pro_from_budget = (((daily_calorie_target as f64) * 0.35) / 4.0).floor() as i32;
+    let protein_target_g = ((ref_weight * 1.65).round() as i32)
+        .clamp(60, 190)
+        .min(max_pro_from_budget.max(60));
 
-    // ไขมันดีประมาณ 27% ของพลังงานรวม และส่วนที่เหลือเป็นคาร์โบไฮเดรตเชิงซ้อน
+    // ไขมันดีประมาณ 26–27% ของพลังงานรวม (ขั้นต่ำ 35g เพื่อสมดุลฮอร์โมน แต่ไม่ล้นงบพลังงาน)
+    let max_fat_from_budget = (((daily_calorie_target - protein_target_g * 4 - 240).max(270) as f64) / 9.0).floor() as i32;
     let fat_kcal = (daily_calorie_target as f64) * 0.27;
-    let fat_target_g = ((fat_kcal / 9.0).round() as i32).max(38);
+    let fat_target_g = ((fat_kcal / 9.0).round() as i32)
+        .max(35)
+        .min(max_fat_from_budget.max(30));
 
-    let remaining_kcal = (daily_calorie_target - (protein_target_g * 4) - (fat_target_g * 9)).max(320);
+    let remaining_kcal = (daily_calorie_target - (protein_target_g * 4) - (fat_target_g * 9)).max(0);
     let carbs_target_g = ((remaining_kcal as f64) / 4.0).round() as i32;
 
     // น้ำดื่ม ~33 มล./กก. (1 แก้ว = 250 มล.)
@@ -281,8 +287,8 @@ pub fn compute_gentle_streak(logged_dates: &[String], today_ymd: &str, max_freez
         if set.contains(&ymd) {
             active_days += 1;
             current -= 1;
-        } else if freezes_used < max_freezes && active_days > 0 {
-            // ตรวจสอบว่าก่อนหน้าวันหลุดมีการบันทึกจริงหรือไม่
+        } else if freezes_used < max_freezes {
+            // อนุญาตให้ใช้วันพักฟรีข้ามวันที่หลุดได้ (รวมถึงกรณีเมื่อวานหลุดและเช้านี้ยังไม่ได้บันทึก) หากวันก่อนหน้านั้นมีการบันทึกจริง
             let prev_ymd = days_to_ymd(current - 1);
             if set.contains(&prev_ymd) {
                 freezes_used += 1;
@@ -344,6 +350,57 @@ pub fn days_to_ymd(days: i64) -> String {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
+/// ตรวจสอบและปรับสมดุลตัวเลขโภชนาการตามกฎ Atwater (4*โปรตีน + 4*คาร์บ + 9*ไขมัน ≈ แคลอรี่) และ น้ำตาล <= คาร์โบไฮเดรต เสมอ
+pub fn reconcile_macro_energy(
+    calories: i32,
+    protein_g: f64,
+    carbs_g: f64,
+    fat_g: f64,
+    sodium_mg: i32,
+    sugar_g: f64,
+) -> (i32, f64, f64, f64, i32, f64) {
+    let p = ((protein_g.max(0.0)) * 10.0).round() / 10.0;
+    let c = ((carbs_g.max(0.0)) * 10.0).round() / 10.0;
+    let f = ((fat_g.max(0.0)) * 10.0).round() / 10.0;
+    let sug = ((sugar_g.max(0.0).min(c)) * 10.0).round() / 10.0;
+    let sod = sodium_mg.max(0);
+
+    let atwater = (p * 4.0 + c * 4.0 + f * 9.0).round() as i32;
+    let cal_clean = calories.max(0);
+    let final_cal = if atwater == 0 {
+        cal_clean
+    } else {
+        let diff = (cal_clean - atwater).abs();
+        let tol = 18.max(((atwater as f64) * 0.10).round() as i32);
+        if cal_clean == 0 || diff > tol {
+            atwater
+        } else {
+            cal_clean
+        }
+    };
+
+    (final_cal, p, c, f, sod, sug)
+}
+
+pub fn reconcile_food_item_macros(mut item: AnalyzedFoodItem) -> AnalyzedFoodItem {
+    let (cal, p, c, f, sod, sug) = reconcile_macro_energy(
+        item.calories,
+        item.protein_g,
+        item.carbs_g,
+        item.fat_g,
+        item.sodium_mg,
+        item.sugar_g,
+    );
+    item.calories = cal;
+    item.protein_g = p;
+    item.carbs_g = c;
+    item.fat_g = f;
+    item.sodium_mg = sod;
+    item.sugar_g = sug;
+    item.portion_amount = ((item.portion_amount.max(0.1)) * 10.0).round() / 10.0;
+    item
 }
 
 pub fn daily_dietitian_tips() -> &'static [&'static str] {

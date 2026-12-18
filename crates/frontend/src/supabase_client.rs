@@ -1,7 +1,7 @@
-use crate::browser_apis::{today_ymd_local, AuthSession};
+use crate::browser_apis::{save_auth_session, today_ymd_local, AuthSession};
 use hoondee_shared::{
     ActivityLevel, AppStateData, DailyMetric, FavoriteMeal, Gender, IfProtocol, MealEntry,
-    MealSlot, PaceGoal,
+    MealSlot,
 };
 use serde_json::{json, Value};
 
@@ -104,15 +104,76 @@ fn extract_session_from_auth_json(body: &Value, fallback_email: &str) -> Result<
     })
 }
 
-/// โอนย้ายข้อมูลจากโหมดทดลองใช้ (Guest Mode) ขึ้น Supabase Cloud และดึงข้อมูลจากเครื่องอื่นมารวมกันโดยไม่สูญหาย
+pub async fn refresh_supabase_session(
+    supabase_url: &str,
+    anon_key: &str,
+    refresh_token: &str,
+    fallback_email: &str,
+) -> Result<AuthSession, String> {
+    if refresh_token.trim().is_empty() {
+        return Err("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้งครับ".to_string());
+    }
+    let url = format!(
+        "{}/auth/v1/token?grant_type=refresh_token",
+        supabase_url.trim_end_matches('/')
+    );
+    let resp = gloo_net::http::Request::post(&url)
+        .header("apikey", anon_key)
+        .header("Content-Type", "application/json")
+        .json(&json!({ "refresh_token": refresh_token }))
+        .map_err(|_| "เตรียมข้อมูลต่ออายุเซสชันไม่สำเร็จ".to_string())?
+        .send()
+        .await
+        .map_err(|_| "เชื่อมต่อระบบต่ออายุเซสชันไม่สำเร็จ".to_string())?;
+
+    if resp.status() >= 400 {
+        return Err("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้งครับ".to_string());
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| "อ่านโทเค็นใหม่ไม่สำเร็จ".to_string())?;
+    let new_sess = extract_session_from_auth_json(&body, fallback_email)?;
+    save_auth_session(Some(&new_sess));
+    Ok(new_sess)
+}
+
+/// โอนย้ายข้อมูลจากโหมดทดลองใช้ (Guest Mode) ขึ้น Supabase Cloud และดึงข้อมูลจากเครื่องอื่นมารวมกันโดยไม่สูญหาย (พร้อมต่ออายุโทเค็นอัตโนมัติ)
 pub async fn sync_state_with_supabase(
     supabase_url: &str,
     anon_key: &str,
     session: &AuthSession,
     local_state: &AppStateData,
-) -> Result<AppStateData, String> {
+) -> Result<(AppStateData, Option<AuthSession>), String> {
     let base = supabase_url.trim_end_matches('/');
-    let auth_bearer = format!("Bearer {}", session.access_token);
+    let mut active_sess = session.clone();
+    let mut refreshed_opt: Option<AuthSession> = None;
+
+    // ตรวจสอบโทเค็นด้วยคำขอแรก หากได้ 401 ให้ต่ออายุด้วย refresh_token อัตโนมัติทันที
+    let check_resp = gloo_net::http::Request::get(&format!(
+        "{}/rest/v1/hoondee_profiles?select=user_id&limit=1",
+        base
+    ))
+    .header("apikey", anon_key)
+    .header("Authorization", &format!("Bearer {}", active_sess.access_token))
+    .send()
+    .await
+    .map_err(|_| "เชื่อมต่อ Supabase Cloud ไม่สำเร็จ".to_string())?;
+
+    if check_resp.status() == 401 {
+        let renewed = refresh_supabase_session(
+            supabase_url,
+            anon_key,
+            &active_sess.refresh_token,
+            &active_sess.email,
+        )
+        .await?;
+        active_sess = renewed.clone();
+        refreshed_opt = Some(renewed);
+    }
+
+    let auth_bearer = format!("Bearer {}", active_sess.access_token);
+    let session = &active_sess;
 
     // 1. Upsert โปรไฟล์ร่างกายและเป้าหมาย (ถ้าเคยตั้งค่าในเครื่องแล้ว)
     if local_state.profile.onboarded {
@@ -292,9 +353,8 @@ pub async fn sync_state_with_supabase(
                 merged.profile.waist_cm = as_f64(&row["waist_cm"]);
                 merged.profile.activity_level =
                     ActivityLevel::from_db_str(row["activity_level"].as_str().unwrap_or("light"));
-                merged.profile.pace_goal = PaceGoal::Balanced;
                 merged.profile.daily_calorie_target =
-                    row["daily_calorie_target"].as_i64().unwrap_or(1450) as i32;
+                    row["daily_calorie_target"].as_i64().unwrap_or(1372) as i32;
                 merged.profile.protein_target_g =
                     row["protein_target_g"].as_i64().unwrap_or(95) as i32;
                 merged.profile.carbs_target_g =
@@ -345,6 +405,14 @@ pub async fn sync_state_with_supabase(
                 });
             }
             if !cloud_meals.is_empty() {
+                for local_m in &local_state.meals {
+                    if !cloud_meals
+                        .iter()
+                        .any(|cm| cm.client_entry_id == local_m.client_entry_id)
+                    {
+                        cloud_meals.push(local_m.clone());
+                    }
+                }
                 merged.meals = cloud_meals;
             }
         }
@@ -376,6 +444,15 @@ pub async fn sync_state_with_supabase(
                 }
             }
             if !cloud_metrics.is_empty() {
+                for local_d in &local_state.metrics {
+                    if !cloud_metrics
+                        .iter()
+                        .any(|cd| cd.metric_date == local_d.metric_date)
+                    {
+                        cloud_metrics.push(local_d.clone());
+                    }
+                }
+                cloud_metrics.sort_by(|a, b| a.metric_date.cmp(&b.metric_date));
                 merged.metrics = cloud_metrics;
             }
         }
@@ -410,13 +487,39 @@ pub async fn sync_state_with_supabase(
                 });
             }
             if !cloud_favs.is_empty() {
+                for local_f in &local_state.favorites {
+                    if !cloud_favs
+                        .iter()
+                        .any(|cf| cf.client_fav_id == local_f.client_fav_id)
+                    {
+                        cloud_favs.push(local_f.clone());
+                    }
+                }
                 merged.favorites = cloud_favs;
             }
         }
     }
 
     merged.last_synced_at = Some(today_ymd_local());
-    Ok(merged)
+    Ok((merged, refreshed_opt))
+}
+
+pub async fn delete_favorite_on_supabase(
+    supabase_url: &str,
+    anon_key: &str,
+    session: &AuthSession,
+    client_fav_id: &str,
+) {
+    let url = format!(
+        "{}/rest/v1/hoondee_meal_favorites?client_fav_id=eq.{}",
+        supabase_url.trim_end_matches('/'),
+        client_fav_id
+    );
+    let _ = gloo_net::http::Request::delete(&url)
+        .header("apikey", anon_key)
+        .header("Authorization", &format!("Bearer {}", session.access_token))
+        .send()
+        .await;
 }
 
 pub async fn delete_meal_on_supabase(

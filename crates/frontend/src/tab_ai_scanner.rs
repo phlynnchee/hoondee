@@ -554,6 +554,7 @@ pub fn AiScannerTab(
             let mut sum_carb = 0.0f64;
             let mut sum_fat = 0.0f64;
             let mut sum_sod = 0i32;
+            let mut sum_sug = 0.0f64;
 
             for (i, it) in res.items.iter().enumerate() {
                 let m = *mults.get(i).unwrap_or(&1.0);
@@ -562,6 +563,7 @@ pub fn AiScannerTab(
                 sum_carb += it.carbs_g * m;
                 sum_fat += it.fat_g * m;
                 sum_sod += ((it.sodium_mg as f64) * m).round() as i32;
+                sum_sug += it.sugar_g * m;
             }
 
             view! {
@@ -587,6 +589,9 @@ pub fn AiScannerTab(
                                 let disp_amt = ((item.portion_amount * m) * 10.0).round() / 10.0;
                                 let disp_cal = ((item.calories as f64) * m).round() as i32;
                                 let disp_pro = item.protein_g * m;
+                                let disp_carb = item.carbs_g * m;
+                                let disp_fat = item.fat_g * m;
+                                let disp_sod = ((item.sodium_mg as f64) * m).round() as i32;
 
                                 view! {
                                     <div class="meal-row" style="background:#ffffff;">
@@ -596,8 +601,8 @@ pub fn AiScannerTab(
                                             </div>
                                             <div class="tabular" style="font-size:0.8rem; color:var(--ink-500);">
                                                 {format!(
-                                                    "{:.1} {} • {} แคล • โปรตีน {:.1}g",
-                                                    disp_amt, item.portion_unit, disp_cal, disp_pro
+                                                    "{:.1} {} • {} แคล • โปรตีน {:.1}g • คาร์บ {:.1}g • ไขมัน {:.1}g • โซเดียม {} มก.",
+                                                    disp_amt, item.portion_unit, disp_cal, disp_pro, disp_carb, disp_fat, disp_sod
                                                 )}
                                             </div>
                                         </div>
@@ -644,8 +649,8 @@ pub fn AiScannerTab(
                     <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; flex-wrap:wrap;">
                         <div class="tabular" style="font-size:0.83rem; color:var(--ink-700); font-weight:600;">
                             {format!(
-                                "คาร์บ {:.0}g • ไขมัน {:.0}g • โซเดียม {} มก.",
-                                sum_carb, sum_fat, sum_sod
+                                "รวมสารอาหารทั้งมื้อ: โปรตีน {:.1}g • คาร์โบไฮเดรต {:.1}g • ไขมัน {:.1}g • น้ำตาล {:.1}g • โซเดียม {} มก.",
+                                sum_pro, sum_carb, sum_fat, sum_sug, sum_sod
                             )}
                         </div>
                         <button class="btn btn-primary" on:click=save_analyzed_meal>

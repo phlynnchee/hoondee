@@ -248,7 +248,7 @@ pub struct UserProfile {
 
 impl Default for UserProfile {
     fn default() -> Self {
-        Self {
+        let mut p = Self {
             display_name: "ผู้ใช้งานหุ่นดี".to_string(),
             gender: Gender::Female,
             age_years: 30,
@@ -259,19 +259,21 @@ impl Default for UserProfile {
             waist_cm: Some(80.0),
             activity_level: ActivityLevel::Light,
             pace_goal: PaceGoal::Balanced,
-            daily_calorie_target: 1450,
+            daily_calorie_target: 1372,
             protein_target_g: 92,
-            carbs_target_g: 155,
-            fat_target_g: 48,
+            carbs_target_g: 149,
+            fat_target_g: 41,
             sodium_limit_mg: 2000,
             sugar_limit_g: 24,
-            water_target_glasses: 8,
+            water_target_glasses: 9,
             if_enabled: true,
             if_protocol: IfProtocol::If16_8,
             if_started_epoch_ms: None,
             streak_freeze_left: 2,
             onboarded: false,
-        }
+        };
+        crate::nutrition::apply_plan_to_profile(&mut p);
+        p
     }
 }
 
@@ -363,4 +365,22 @@ pub struct PublicRuntimeConfig {
     pub supabase_anon_key: String,
     pub gemini_cloud_configured: bool,
     pub gemini_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiMealSuggestRequest {
+    pub remaining_kcal: i32,
+    pub remaining_protein_g: f64,
+    pub remaining_carbs_g: f64,
+    pub remaining_fat_g: f64,
+    pub current_sodium_mg: i32,
+    pub sodium_limit_mg: i32,
+    pub preference_th: String,
+    pub venue_filter_th: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiMealSuggestResponse {
+    pub suggestions: Vec<crate::recommender::NextMealSuggestion>,
+    pub engine_used: String,
 }
