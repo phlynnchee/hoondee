@@ -56,8 +56,8 @@ async fn main() {
 
     let port: u16 = env::var("PORT")
         .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(10000);
 
     let state = Arc::new(ServerState {
         http_client: reqwest::Client::builder()
@@ -97,10 +97,11 @@ async fn main() {
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     println!(
-        "🌿 เซิร์ฟเวอร์ 'หุ่นดี' (Pure Rust Axum) พร้อมให้บริการที่ http://localhost:{}",
+        "🌿 เซิร์ฟเวอร์ 'หุ่นดี' (Pure Rust Axum) พร้อมให้บริการที่ http://0.0.0.0:{}",
         port
     );
     println!("📁 เสิร์ฟไฟล์หน้าเว็บ WASM จาก: {}", dist_dir.display());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

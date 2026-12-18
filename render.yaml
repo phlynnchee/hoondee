@@ -6,7 +6,7 @@ services:
     healthCheckPath: /api/health
     envVars:
       - key: PORT
-        value: "8080"
+        value: "10000"
       - key: GEMINI_MODEL
         value: gemini-3.1-flash-lite
       - key: SUPABASE_URL

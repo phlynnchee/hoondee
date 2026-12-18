@@ -24,6 +24,6 @@ WORKDIR /app
 COPY --from=builder /app/target/release/hoondee-backend /app/hoondee-backend
 COPY --from=builder /app/crates/frontend/dist /app/dist
 
-ENV PORT=8080
-EXPOSE 8080
+ENV PORT=10000
+EXPOSE 10000
 CMD ["/app/hoondee-backend"]
